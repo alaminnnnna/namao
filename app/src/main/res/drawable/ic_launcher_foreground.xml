@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle inner tonal disc inside safe zone -->
+    <path
+        android:fillColor="#1A97F0FF"
+        android:pathData="M54,23A31,31 0 1,1 53.99,23Z" />
+    <!-- Left and right parallel segmented stream pillars -->
+    <path
+        android:fillColor="#97F0FF"
+        android:pathData="M37.5,33C39.16,33 40.5,34.34 40.5,36V47C40.5,48.66 39.16,50 37.5,50C35.84,50 34.5,48.66 34.5,47V36C34.5,34.34 35.84,33 37.5,33ZM70.5,33C72.16,33 73.5,34.34 73.5,36V47C73.5,48.66 72.16,50 70.5,50C68.84,50 67.5,48.66 67.5,47V36C67.5,34.34 68.84,33 70.5,33Z" />
+    <!-- Primary bold downward download arrow + tray -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,27C56.21,27 58,28.79 58,31V55.34L65.17,48.17C66.73,46.61 69.27,46.61 70.83,48.17C72.39,49.73 72.39,52.27 70.83,53.83L56.83,67.83C55.27,69.39 52.73,69.39 51.17,67.83L37.17,53.83C35.61,52.27 35.61,49.73 37.17,48.17C38.73,46.61 41.27,46.61 42.83,48.17L50,55.34V31C50,28.79 51.79,27 54,27ZM34,72.5C34,70.57 35.57,69 37.5,69H70.5C72.43,69 74,70.57 74,72.5C74,74.43 72.43,76 70.5,76H37.5C35.57,76 34,74.43 34,72.5Z" />
+</vector>

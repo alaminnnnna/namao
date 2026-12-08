@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Namao</string>
+    <string name="notification_channel_downloads">Active Downloads</string>
+    <string name="notification_channel_downloads_desc">Progress and controls for active downloads</string>
+    <string name="notification_channel_completed">Completed Downloads</string>
+    <string name="notification_channel_completed_desc">Alerts when downloads finish saving or uploading</string>
+</resources>

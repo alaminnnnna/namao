@@ -1,0 +1,6 @@
+{
+  "name": "Namao",
+  "description": "A fast, Pixel-grade Material 3 multi-download manager for Android with segmented downloads, format extraction, cookie auth, and Telegram cloud backup.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

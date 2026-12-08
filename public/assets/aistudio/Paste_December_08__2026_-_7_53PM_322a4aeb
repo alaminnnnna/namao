@@ -1,0 +1,320 @@
+# NAMAO — Full Build Prompt for an AI IDE (Cursor / Windsurf / Claude Code / Copilot Agent)
+
+> Paste everything below into your AI IDE. Work in the milestones in section 17, one at a time, and make sure the app builds and runs after each one.
+
+---
+
+## 0. Your role and working rules
+
+You are a senior Android + Flutter + Rust engineer. Build a production-quality Android app called **Namao** (display name `namao`, package id `com.alaminnna.namao`).
+
+Rules for yourself:
+
+1. **Never guess an API.** Before using the Rust download engine, the Kite code, or any library, open its source or docs and read the real function signatures. If something is unclear, say so in a `DECISIONS.md` file and pick the simplest option.
+2. **Build in milestones** (section 17). After each milestone: the project must compile, run on a real device or emulator, and the milestone's acceptance checks must pass before you continue.
+3. **Do not stop to ask questions.** Make a reasonable choice, write it down in `DECISIONS.md`, and keep going.
+4. Keep the UI thread free. All networking, parsing, and file work happens off the UI thread (Rust runtime, Kotlin coroutines, or Dart isolates).
+5. Write clean, typed, null-safe code with small files and clear folder structure (section 16).
+
+---
+
+## 1. What Namao is
+
+A multi-download manager for Android with a Material 3 look that feels like a first-party Google app (think Pixel apps: Clock, Files, Recorder). It is fast, smooth, and minimal.
+
+**Core experience:**
+
+1. The user copies a link anywhere on the phone.
+2. The user opens Namao.
+3. Namao automatically reads the clipboard, finds the link, and shows a "Link detected" card.
+4. Namao runs **yt-dlp** on that link and shows every available format (resolution, extension, codec, fps, file size, audio/video type).
+5. The user taps **one format row** and that download **starts immediately**.
+6. The file is saved into the phone's public **Downloads** folder (`Downloads/Namao/`).
+
+Namao also downloads normal direct file links (zip, apk, pdf, mp4, ...) with a fast multi-connection engine, and has everything the Kite app has (section 8), including cookie-based login and Telegram upload.
+
+---
+
+## 2. Tech stack (decided, do not change without writing it in DECISIONS.md)
+
+| Layer | Choice | Why |
+|---|---|---|
+| UI | **Flutter (stable), Dart, Material 3** with `useMaterial3: true` | Kite is Flutter, so its code can be studied and reused directly |
+| State | **Riverpod** (`flutter_riverpod`, with code generation if convenient) | Same as Kite |
+| Database | **Drift** (SQLite) | Same as Kite |
+| Dynamic color | `dynamic_color` package, fallback to `ColorScheme.fromSeed` | Pixel wallpaper theming |
+| Download engine | **`mdm-engine`** Rust crate from `https://github.com/anefzaoui/misterdownloadmanager` (folder `crates/engine`): segmentation, parallel connections, resume, speed limits | Requested by the user |
+| Rust ↔ Dart bridge | **flutter_rust_bridge v2** + `cargo-ndk` for `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android` | Typed async bridge with Streams for progress |
+| yt-dlp on Android | **youtubedl-android** (Seal fork: `io.github.junkfood02.youtubedl-android`, modules `library` + `ffmpeg`) called from Kotlin and exposed to Dart through a `MethodChannel` + `EventChannel` | Same approach as Kite and Seal |
+| Cookies | Android `WebView` + `CookieManager`, exported to Netscape `cookies.txt` | See section 9 |
+| Telegram | **TDLib** (user login) as the main mode, Bot API as a limited fallback | See section 10 |
+| Secrets | `flutter_secure_storage` (Android Keystore backed) | Cookies and Telegram session |
+
+### Reference repositories to read first (before writing code)
+
+1. **mdm-engine**: `https://github.com/anefzaoui/misterdownloadmanager`, folder `crates/engine` (crate name `mdm-engine`). Also read `docs/ARCHITECTURE.md` and the engine's tests/examples. Write down its public API (create download, start, pause, resume, cancel, progress events, connection count, speed limit, headers, cookies) in `DECISIONS.md`. The repo is a Rust workspace (edition 2024, Rust stable 1.95+) and was written for desktop, so **audit it for Android**: it must cross-compile for Android targets, use `rustls` instead of OpenSSL, avoid Windows-only APIs, and not depend on desktop-only crates. If it needs small patches, create a thin wrapper crate `namao_core` in our repo that depends on it (path or git dependency) and keep patches minimal and documented.
+2. **Kite**: `https://github.com/zenzer0s/kite` (Flutter, Riverpod, Drift, youtubedl-android, Material 3 + dynamic color). Read `lib/` and `android/` and reuse its logic for: yt-dlp calls, queue, cookie WebView, Telegram integration, yt-dlp binary update, history. Namao must include every Kite feature (section 8).
+3. **Seal** (`https://github.com/JunkFood02/Seal`) for the youtubedl-android usage patterns Kite credits.
+
+### Licensing
+
+`mdm-engine` is GPL-3.0, Kite is GPLv3, and youtubedl-android is GPL-3.0. So **Namao must be released under GPL-3.0**. Add `LICENSE`, keep original copyright headers on reused code, and add `ATTRIBUTION.md` (shown in the Info tab too).
+
+---
+
+## 3. The main flow in detail: clipboard → formats → download
+
+### 3.1 Clipboard auto-detect
+
+Important Android fact: there is **no runtime "clipboard permission"** to ask for. Since Android 10, an app can read the clipboard only while it is in the foreground and focused. So implement it like this:
+
+- Read the clipboard when the app **resumes and the window gains focus** (use `WidgetsBindingObserver.didChangeAppLifecycleState` → `resumed`, plus Kotlin `onWindowFocusChanged`, because reading too early returns null on Android 10+). Do it through a small Kotlin `MethodChannel` call (`ClipboardManager.primaryClip`) with a ~150 ms delay after focus.
+- Extract the first `http(s)://` URL from the clip text with a robust regex. Ignore the clip if it is the same URL that was already handled in this session (remember the last handled URL hash).
+- Show a **"Link detected" bottom sheet or card** with the URL, the site favicon/domain, and a **Fetch formats** button that starts automatically after a short moment (user setting: *Auto-fetch on detect*, default ON). If the user dismisses it, do not show the same URL again until the clipboard changes.
+- Also support: pasting manually into the URL field on Home, the Android **Share sheet** (`ACTION_SEND` with `text/plain`), and `ACTION_VIEW` intent filters for `http/https` links so "Open with Namao" works.
+- Add an onboarding step that explains the clipboard behaviour honestly ("Namao checks your clipboard when you open the app. Nothing is uploaded.") and a setting to turn it off.
+
+### 3.2 Fetching formats with yt-dlp
+
+- Call yt-dlp through youtubedl-android with the equivalent of `--dump-single-json --no-playlist` (and a *Playlist* toggle that uses `--flat-playlist` first and lets the user pick items). Pass the cookie file (section 9) when one exists for that domain. Run it on a background coroutine with a timeout (30 s) and a cancel button.
+- Parse the JSON `formats[]` into a `FormatOption` model: `formatId, ext, resolution, height, width, fps, vcodec, acodec, filesize, filesizeApprox, tbr, vbr, abr, formatNote, protocol, url, httpHeaders, language, dynamicRange`.
+- Show **skeleton/shimmer loading** while fetching, then an expressive result screen:
+  - Header: thumbnail (rounded 28 dp), title, uploader, duration.
+  - Segmented/tab control: **Video + Audio** · **Video only** · **Audio only**. Sort by quality descending.
+  - Each format is a large tappable row/card: resolution badge (e.g. `4K`, `1080p60`, `HDR`), extension chip, codec text, size (`~148 MB`, estimate marked with `~`), and a trailing download icon.
+  - Quick chips at the top: **Best video**, **Best audio (M4A)**, **MP3**.
+- **Tapping a format row starts the download immediately** (no extra confirm dialog). Give instant feedback: haptic tick, a short shared-axis/container-transform animation, a snackbar "Download started", and a badge bump on the Downloads tab. If the tapped format is **video-only**, automatically pair it with the best audio and merge (show a small "+ best audio" label on those rows so it is not a surprise).
+- If yt-dlp reports the URL as unsupported but a quick `HEAD`/ranged `GET` shows a downloadable file (non-HTML content type or `Content-Disposition`), show a single **Direct file** card (name, size, type) with one Download button, handled by the Rust engine.
+
+---
+
+## 4. Download pipeline (how the Rust engine is used)
+
+Goal: the `mdm-engine` does the actual byte transfer whenever it can, because it is the fast multi-connection engine the user wants.
+
+Routing logic (put it in one `DownloadRouter` class with unit tests):
+
+1. **Direct file URL** → `mdm-engine` only (segmented, resumable, N connections).
+2. **yt-dlp format with a single progressive HTTP(S) URL** (`protocol` = `https`/`http`, has both audio and video or is audio-only): take `url` + `http_headers` (+ cookies) from the yt-dlp JSON and download with `mdm-engine`.
+3. **Video-only + audio-only pair (DASH)**: download both streams with `mdm-engine` in parallel, then merge with the bundled **ffmpeg** (youtubedl-android ffmpeg module) using stream copy (`-c copy`), then delete temp files.
+4. **HLS/DASH manifests (`m3u8`, `mpd`), fragmented streams, or sites where the direct URL expires or throttles** → fall back to the **yt-dlp native downloader** (and report progress from its output). Mark these in the DB as `engine = ytdlp`.
+5. After a successful download: optionally embed metadata/thumbnail, optionally convert audio (MP3/M4A/OPUS), then move to Downloads (section 5), then trigger Telegram upload if enabled (section 10).
+
+Engine features to expose in Settings: connections per download (1–16, default 8), max concurrent downloads (1–5, default 3), global speed limit, Wi-Fi-only toggle, auto-retry with backoff, resume after app kill / reboot.
+
+Bridge design (flutter_rust_bridge):
+
+- Rust exposes: `start(job) -> Stream<Progress>`, `pause(id)`, `resume(id)`, `cancel(id)`, `set_limits(...)`.
+- **Throttle progress events to ~10 per second per download** inside Rust so Dart is never flooded.
+- Persist job state (segments done, ETag/Last-Modified, temp path) so resume works after a crash.
+
+---
+
+## 5. Saving files to Downloads (scoped storage done right)
+
+- Android 10+ (API 29+): write the final file with **`MediaStore.Downloads`** into `Downloads/Namao/` (use `RELATIVE_PATH = "Download/Namao"`, `IS_PENDING = 1` while writing, then `0`). No broad storage permission needed.
+- The engine writes to a **temp file in the app's private storage** (`getExternalFilesDir`/cache) because segmented writes need random access. When finished (and merged), **copy/stream into MediaStore** and delete the temp file. Show "Saving to Downloads…" for large files.
+- Android 9 and below: request `WRITE_EXTERNAL_STORAGE` and write to `Environment.DIRECTORY_DOWNLOADS/Namao`.
+- Make the folder name a setting. Add an **Open file / Open folder / Share / Delete** action to each finished item. After saving, notify the media scanner so the file appears in Files and Gallery.
+- Handle name collisions (`file (1).mp4`), illegal characters, very long names, and low-disk-space (check free space before starting and show a clear error).
+
+---
+
+## 6. Background work and notifications
+
+- Use a **foreground service** (`foregroundServiceType="dataSync"`) while downloads are active, with one ongoing notification showing overall progress and per-download progress notifications with **Pause/Resume/Cancel** actions.
+- Android 15 limits `dataSync` foreground services to about 6 hours in 24 hours: implement `onTimeout`, save state, and resume the queue gracefully. On Android 14+ consider user-initiated data transfer jobs as an alternative for long downloads, and document the choice.
+- Request `POST_NOTIFICATIONS` on Android 13+ at a sensible moment (first download), not at launch.
+- Ask the user to exempt the app from battery optimisation only if downloads get killed, with a clear explanation.
+- Queue survives app kill and device reboot (`BOOT_COMPLETED` receiver restores unfinished jobs when the user setting allows).
+
+---
+
+## 7. Multiple-download manager features
+
+- Add many downloads at once; each has state: `queued, fetching, downloading, paused, merging, converting, uploading(Telegram), completed, failed, cancelled`.
+- Downloads tab: active list (live progress, speed, ETA, connection count), completed list, failed list with **Retry**. Swipe actions (dismiss to cancel/delete with undo). Multi-select mode (select all, pause/resume/delete/share selected). Search and filter chips (All, Video, Audio, Other, Failed).
+- Reorder queue by long-press drag. "Pause all / Resume all".
+- History in Drift DB with re-download.
+
+---
+
+## 8. Kite feature parity (all of it)
+
+Clone the behaviour of every Kite feature:
+
+- Multi-site downloading using the latest **yt-dlp** core (hundreds of sites).
+- **4K/8K** video and high-bitrate **audio (MP3 / M4A / OPUS)**.
+- **Expressive Material 3 UI** with fluid transitions and **dynamic color**.
+- **Advanced queue**: history, active tasks, background processing.
+- **One-tap yt-dlp binary update** in Settings (show current version, last updated, progress, changelog link, rollback if the update fails).
+- **Cookie-based authentication** (section 9).
+- **Telegram integration** (section 10).
+
+Study Kite's `lib/` before writing these, and reuse its code where it is good (it is GPLv3, same as Namao).
+
+---
+
+## 9. 🍪 Cookie-based authentication (built-in secure WebView)
+
+Purpose: access restricted content, download from private accounts (for example Instagram or YouTube accounts the user owns or can legitimately access), and get past age or region playback restrictions that block plain downloaders.
+
+Implementation:
+
+- Settings → **Accounts & Cookies** → list of supported sites (YouTube, Instagram, Facebook, X/Twitter, TikTok, Reddit, plus **Custom site**). Each shows state: `Not signed in / Signed in / Expired`.
+- Tapping **Sign in** opens a full-screen **in-app WebView** (Android `WebView`, hosted through a platform view or a Kotlin activity) at the site's login page. The user logs in normally.
+- When the user taps **Done** (or on a navigation-finished heuristic), read the cookies with `CookieManager.getCookie(url)` for the site's domains and convert them to a **Netscape `cookies.txt`** file (one file per site, correct `domain`, `path`, `secure`, `expiry`, `name`, `value` columns, `#HttpOnly_` prefix handled). Pass it to yt-dlp with `--cookies <file>` and also forward the `Cookie` header to the Rust engine for direct downloads from that domain.
+- Store cookie files **encrypted** (Android Keystore via `flutter_secure_storage`, or an encrypted file) in app-private storage. Never log cookies. Never upload them anywhere.
+- Auto-select the right cookie file based on the URL's domain. Show a small "Using your YouTube account" chip on the formats screen when applied.
+- Provide **Sign out** (delete cookies + `CookieManager.removeAllCookies`) and **Clear all**. Detect expiry/401/"login required" errors from yt-dlp and prompt "Session expired — sign in again".
+- Known issue to handle: some providers (notably Google) block sign-in inside embedded WebViews. Use a current mobile Chrome user-agent for the WebView, keep the UA identical to the one passed to yt-dlp (`--user-agent`), and if sign-in is still blocked, show a clear message and offer **Import cookies.txt** from a file as a fallback.
+- Add a short privacy explanation screen before the first sign-in.
+
+---
+
+## 10. 🤖 Telegram integration (unlimited cloud storage)
+
+Purpose: automatically send finished downloads to the user's Telegram so Telegram becomes free cloud storage reachable from any device, without using local storage.
+
+Implementation:
+
+- Settings → **Telegram** → **Connect**. Main mode: **user account login with TDLib** (phone number → code → optional 2-step password). The user supplies/uses `api_id` and `api_hash` (from `my.telegram.org`); keep them in a build config, not in git. Store the TDLib session in app-private encrypted storage.
+- Upload destinations: **Saved Messages** (default) or a **private channel/chat the user picks**.
+- Options: *Auto-send after download* (global default) plus a per-download **"Send to Telegram"** toggle on the format screen and a **Send to Telegram** action on finished items; *Delete local file after successful upload* (default OFF); *Upload over Wi-Fi only*.
+- Uploads are chunked, show progress in the Downloads tab (state `uploading`) and in notifications, can be cancelled, auto-retried, and survive app restarts. Respect Telegram limits (about 2 GB per file for normal accounts, about 4 GB for Premium) and split or warn for larger files.
+- Send video as a streamable video when possible, audio as audio, everything else as a document, with a caption containing the title and source URL (option).
+- **Fallback mode:** Bot API (bot token + chat id) for users who do not want to log in, clearly labelled with its lower upload limit (about 50 MB on the standard Bot API).
+- Before implementing, read how Kite does its Telegram connection and mirror its UX and settings where sensible.
+
+---
+
+## 11. UI / UX design — "Pixel-grade", expressive, butter smooth
+
+### 11.1 Look
+
+- **Material 3 (Expressive direction)**: large rounded shapes (28 dp containers, pill buttons), generous spacing, large display typography for titles, tonal surfaces (`surfaceContainer*` roles), expressive but restrained motion.
+- **Dynamic color from the phone's wallpaper**: on Android 12+ (Pixel and others) use `DynamicColorBuilder` from `dynamic_color` for both light and dark `ColorScheme`s. When the Pixel theme/wallpaper changes, the whole app recolors live without restart. Fallback seed color on older devices: a fresh teal-blue.
+- Setting: **Theme mode** (System / Light / Dark), **Dynamic color on/off** (off = seed color picker), **Pure black (AMOLED) dark**.
+- Typography: Google Sans-like feel. Use `Google Sans Flex`/`Roboto Flex` if licensing allows, otherwise `Roboto Flex` via bundled font assets (no network font loading at runtime). Large, confident headings.
+- Edge-to-edge with transparent system bars, correct insets, **predictive back** support (`enableOnBackInvokedCallback`), and proper behaviour on tablets/foldables (adaptive layout with a navigation rail at wide widths).
+
+### 11.2 Floating tab bar (the main navigation)
+
+- A **floating pill-shaped bottom bar** that hovers above the content (about 12–16 dp above the bottom inset, 16 dp side margins, height about 64 dp, fully rounded), using `surfaceContainerHigh` with soft tonal elevation and a subtle blur/transparency.
+- Tabs: **Home**, **Downloads**, **Settings**, **Info**. (Home = link/clipboard + formats; Downloads = queue/history; Settings = everything configurable incl. Accounts/Cookies and Telegram; Info = about the developer.)
+- The selected tab shows an animated **indicator pill** (spring animation) with icon + label; unselected tabs show the icon only. Icons morph (outlined → filled).
+- **Badge** on Downloads showing the count of active downloads.
+- The bar **hides on scroll down and returns on scroll up**, and all scroll views have bottom padding so the last item is never covered.
+- Haptic feedback on tab change. Tab switching uses a smooth fade-through transition and preserves each tab's scroll position and state.
+
+### 11.3 Screens
+
+- **Home**: a big friendly header "Paste or copy a link", a large rounded URL field with Paste/Clear/Fetch actions, the "Link detected" card, recent downloads strip, and supported-site hint chips. Empty state with a tasteful illustration.
+- **Formats screen/sheet** (section 3.2): container-transform from the link card; draggable sheet or full page.
+- **Downloads**: segmented tabs (Active / Completed / Failed), animated progress indicators (use the M3 *wavy* progress style if available in the Flutter version, otherwise a smooth rounded linear indicator), speed/ETA text, per-item overflow menu, empty states.
+- **Settings**: grouped M3 list sections with large section headers: Appearance, Downloads (folder, connections, concurrency, speed limit, Wi-Fi only), Clipboard, Accounts & Cookies, Telegram, yt-dlp (version, update), Notifications, Storage, About.
+- **Info tab**: see section 12.
+- **Onboarding** (3 short pages max): welcome, clipboard behaviour explained, notification permission.
+
+### 11.3b Motion
+
+Use the `animations` package (`SharedAxisTransition`, `FadeThroughTransition`, `OpenContainer`) and spring physics (`SpringDescription`) for taps, sheets, and the tab indicator. Keep durations 200–400 ms with emphasized easing. Honor "Remove animations" accessibility setting.
+
+### 11.4 Performance rules ("butter smooth" is a hard requirement)
+
+- Target a stable **60/90/120 fps** with no jank; verify with the Flutter DevTools performance overlay in `--profile` mode. Use the **Impeller** renderer (default on Android) and request the device's highest refresh rate.
+- Use `const` widgets, small widgets, `ListView.builder`/slivers, `RepaintBoundary` around animated progress items, `select` on Riverpod providers so only the changed tile rebuilds, and keyed list items.
+- Never parse JSON or touch the disk on the UI isolate (use `compute`/`Isolate.run`, Kotlin coroutines, Rust async).
+- Cache thumbnails (`cached_network_image` with size-constrained decoding).
+- Cold start under about 1 second on a mid-range phone; keep the first frame light and lazy-load heavy services (TDLib, WebView) only when needed.
+- Release build with R8/ProGuard rules for youtubedl-android and TDLib, split-per-ABI APKs and an AAB, and tree-shaken icons.
+
+---
+
+## 12. ℹ️ Info tab (about the developer)
+
+The Info tab is a beautiful, scrollable M3 page about the developer, based on `https://www.alaminnna.ami.bd/`:
+
+- Hero: circular profile image (bundle the portrait as an asset; do not hotlink), name **AL AMIN (Al A Min)**, brand **Alaminnna**, tagline *"AI-powered Full Stack Developer, building modern web experiences from Dhaka, Bangladesh."*
+- Short bio card: builds scalable AI-powered web apps, premium user experiences, automation systems, and developer tools; open source contributor; available for freelance projects and collaborations.
+- Skills chips: HTML, CSS, JavaScript, TypeScript, React, Next.js, Node.js, Express.js, Python, OpenAI API, AI integration, Automation, MongoDB, Firebase, Supabase, Tailwind CSS, Git & GitHub, Vercel, Figma.
+- Buttons/list tiles that open in a **Custom Tab** (`flutter_custom_tabs`): **Website** `https://alaminnna.ami.bd` (and its `/works`, `/info`, `/contact` pages), **GitHub** `https://github.com/alaminnna`, **LinkedIn** `https://linkedin.com/in/alaminnna`, **Instagram** `https://instagram.com/alaminnna`, **YouTube** `https://youtube.com/@alaminnna`, **Email** `mailto:ikalamin0@gmail.com`. Long-press a tile to copy the link.
+- App section: Namao version + build number, **Check for updates**, **Open-source licenses** (use `showLicensePage` plus a custom list), **Credits** (yt-dlp, youtubedl-android, Seal, Kite, Mister Download Manager engine, Flutter, Riverpod, Drift, TDLib), and the **GPL-3.0** notice with a source-code link.
+- Style: same dynamic color theme, big rounded cards, staggered entrance animation.
+
+---
+
+## 13. Data model (Drift)
+
+Tables (adjust names as needed, but keep these fields):
+
+- `downloads`: `id, url, title, uploader, thumbnailUrl, durationSec, formatId, formatLabel, ext, engine (rust|ytdlp), state, progress, bytesDone, bytesTotal, speedBps, etaSec, tempPath, finalUri, mimeType, errorCode, errorMessage, connections, createdAt, updatedAt, completedAt, telegramState, telegramMessageId`
+- `segments` (engine resume data): `downloadId, index, start, end, done`
+- `accounts`: `siteKey, domainList, cookieFileRef, status, updatedAt`
+- `settings` key/value (or `shared_preferences` for simple flags)
+- `history`/`recent_links` for the Home strip
+
+---
+
+## 14. Android manifest / permissions
+
+`INTERNET`, `ACCESS_NETWORK_STATE`, `POST_NOTIFICATIONS` (13+), `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `RECEIVE_BOOT_COMPLETED`, `WAKE_LOCK`, `WRITE_EXTERNAL_STORAGE` (`maxSdkVersion=28`). **No** `MANAGE_EXTERNAL_STORAGE`, **no** clipboard permission (none exists). `minSdk 24`, `targetSdk` = current stable. Intent filters for `ACTION_SEND text/plain` and `ACTION_VIEW http/https`. Package the native libs for `arm64-v8a`, `armeabi-v7a`, `x86_64`.
+
+---
+
+## 15. Error handling and edge cases
+
+Handle and show friendly messages for: no internet, DNS/TLS errors, HTTP 403/429/5xx, expired signed URLs (re-resolve with yt-dlp and resume), server without Range support (fall back to single connection), geo-block, age-gate (suggest cookies), private/login-required (suggest cookies), unsupported site, DRM-protected content (say it cannot be downloaded; do not try to bypass DRM), live streams, very large playlists, storage full, app killed mid-download, ffmpeg merge failure, Telegram upload failure/flood-wait, yt-dlp outdated (offer one-tap update and retry).
+
+---
+
+## 16. Suggested project structure
+
+```
+namao/
+  DECISIONS.md  ATTRIBUTION.md  LICENSE (GPL-3.0)  README.md
+  pubspec.yaml
+  lib/
+    main.dart  app.dart
+    core/            theme/  (dynamic color, shapes, typography)  router/  utils/
+    data/            db/ (drift)  repositories/  models/
+    services/        clipboard_service  ytdlp_service  download_router
+                     cookie_service  telegram_service  storage_service
+    features/
+      home/  formats/  downloads/  settings/  accounts/  telegram/  info/  onboarding/
+    widgets/         floating_tab_bar  format_tile  progress_ring ...
+  rust/              (namao_core crate wrapping mdm-engine + FRB api)
+  android/
+    app/src/main/kotlin/.../  MainActivity  ClipboardChannel  YtDlpChannel
+                              MediaStoreWriter  DownloadService  BootReceiver
+                              CookieWebViewActivity
+  test/  integration_test/
+```
+
+---
+
+## 17. Milestones (do them in order, verify each)
+
+1. **Skeleton**: Flutter project, Material 3 theme with dynamic color, floating tab bar with four empty tabs, edge-to-edge, release build runs. *Accept:* changing the wallpaper color on a Pixel recolors the app; tab bar animates smoothly at 90/120 Hz.
+2. **Rust engine bridge**: read `mdm-engine`, create `namao_core`, cross-compile for Android, flutter_rust_bridge wiring, download a direct URL with 8 connections, pause/resume/cancel, throttled progress stream. *Accept:* a 500 MB file downloads, resumes after killing the app, and reports progress smoothly.
+3. **Storage + service**: MediaStore save into `Downloads/Namao/`, foreground service, notifications with actions, queue + Drift persistence. *Accept:* the file appears in the Files app; downloads continue with the screen off.
+4. **yt-dlp + formats UI**: youtubedl-android in Kotlin, channels, format parsing, formats screen with tabs/chips, tap-to-download, router (engine vs yt-dlp), ffmpeg merge. *Accept:* a YouTube-style link lists all formats; tapping 1080p video-only downloads video+audio and produces one merged file.
+5. **Clipboard**: resume/focus detection, Link-detected card, auto-fetch, share-intent and VIEW filters, dedupe logic, onboarding copy. *Accept:* copy a link in Chrome → open Namao → formats appear without typing.
+6. **Downloads manager polish**: tabs, multi-select, retry, reorder, speed limit, concurrency, Wi-Fi-only, boot-resume, history.
+7. **Cookies**: WebView login, cookies.txt export, per-domain selection, encrypted storage, sign out, import fallback, expiry handling.
+8. **Telegram**: TDLib login, upload to Saved Messages/chosen chat, progress/retry, per-download toggle, Bot API fallback.
+9. **Info tab + Settings completion + yt-dlp updater**.
+10. **Performance + hardening**: profile-mode jank pass, cold-start pass, R8 rules, error-state pass (section 15), unit tests for `DownloadRouter`, URL extraction, cookie conversion, and format sorting; a few integration tests; final release APK/AAB.
+
+---
+
+## 18. Definition of done
+
+- All five core steps of section 1 work end to end on a real Pixel device (Android 14/15) and one non-Pixel device (fallback colors).
+- Every Kite feature in section 8 is present and works.
+- No UI jank in profile mode; no work on the UI thread that blocks it.
+- Files land in `Downloads/Namao/` and open correctly from the Downloads tab.
+- No secrets, cookies, or tokens in logs or in git. GPL-3.0 and attribution files present.
+- `README.md` explains how to build (Flutter, Rust + `cargo-ndk`, NDK version, TDLib setup, `api_id`/`api_hash` config) and `DECISIONS.md` lists every non-obvious choice and every deviation from this prompt.
+
+Now start with milestone 1, then continue milestone by milestone.
